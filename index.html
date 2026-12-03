@@ -272,11 +272,15 @@
     Object.entries(params||{}).forEach(([k,v])=>url.searchParams.set(k,v));
     url.searchParams.set('api_key', apiKey);
     const res = await fetch(url.toString());
-    if(res.status===401||res.status===403) throw new Error('WMATA rejected the API key. Tap "Key" and re-enter it.');
-    if(res.status===429) throw new Error('Rate limit hit. Wait a few seconds and try again.');
-    if(!res.ok) throw new Error('WMATA API error ('+res.status+').');
-    return res.json();
+    const fail = msg => Object.assign(new Error(msg), {status:res.status});
+    if(res.status===401||res.status===403) throw fail('WMATA rejected the API key. Tap "Key" and re-enter it.');
+    if(res.status===429) throw fail('Rate limit hit. Wait a few seconds and try again.');
+    if(!res.ok) throw fail('WMATA API error ('+res.status+').');
+    try{ return await res.json(); }
+    catch(e){ throw fail('WMATA returned an unreadable response.'); }
   }
+  // A rejected key affects every request, so it must reach the global error panel.
+  const isKeyError = e => e && (e.status===401 || e.status===403);
 
   function getPosition(){
     return new Promise((resolve,reject)=>{
@@ -334,14 +338,26 @@
     sel.value = currentID;
   }
 
+  // Bus board with no stop dropdown: no stops nearby, or the stop list itself failed to load.
+  function renderBusMessage(title, detail, isError){
+    $('busName').textContent = title;
+    $('busName').classList.remove('hidden');
+    $('busStopSelect').classList.add('hidden');
+    $('busWalk').textContent = '';
+    $('busRows').innerHTML = detail ? '<div class="empty'+(isError?' err':'')+'">'+esc(detail)+'</div>' : '';
+    $('busBoard').classList.remove('hidden');
+  }
+
   function renderBus(bus){
-    const {name, dist, preds, stops, stopID} = bus;
+    const {dist, preds, stops, stopID} = bus;
     fillStopSelect(stops, stopID);
     $('busStopSelect').classList.remove('hidden');
     $('busName').classList.add('hidden');
     $('busWalk').textContent = walkLabel(dist);
     const rows = $('busRows');
-    if(!preds.length){
+    if(bus.error){
+      rows.innerHTML = '<div class="empty err">'+esc(bus.error)+'</div>';
+    } else if(!preds.length){
       rows.innerHTML = '<div class="empty">No buses currently predicted at this stop.</div>';
     } else {
       rows.innerHTML = preds.slice(0,5).map(p=>{
@@ -394,19 +410,56 @@
     if (busStops) return busStops;
     // 0.5 mile radius (~805 m)
     const d = await wmata('/Bus.svc/json/jStops', {Lat:pos.lat, Lon:pos.lon, Radius:805});
-    const stops = (d.Stops||[]).filter(s=>s.StopID && s.StopID!=='0');
-    stops.forEach(s=>s._d = haversine(pos.lat,pos.lon,s.Lat,s.Lon));
+    if(!d || !Array.isArray(d.Stops)) throw new Error('WMATA returned an unexpected bus stop list.');
+    // StopID is treated as an opaque string: only blank / '0' placeholders are dropped, no format is assumed.
+    const stops = d.Stops.map(s=>Object.assign({}, s, {StopID: s && s.StopID!=null ? String(s.StopID).trim() : ''}))
+      .filter(s=>s.StopID && s.StopID!=='0' && Number.isFinite(+s.Lat) && Number.isFinite(+s.Lon));
+    stops.forEach(s=>s._d = haversine(pos.lat,pos.lon,+s.Lat,+s.Lon));
     stops.sort((a,b)=>a._d-b._d);
     busStops = stops;
     return busStops;
   }
 
+  async function fetchPredictions(stop){
+    const p = await wmata('/NextBusService.svc/json/jPredictions', {StopID:stop.StopID});
+    if(!p || !Array.isArray(p.Predictions)) throw new Error('Malformed predictions for stop '+stop.StopID);
+    return p;
+  }
+
+  // Returns {stopID, dist, preds, stops, error?} or null when no stop is in range.
+  // A failing stop (HTTP error, unreadable or malformed body) never fails the whole board:
+  // by default the next-nearest stops are tried; a stop the user picked is shown with an inline error.
   async function nearestBus(){
     const stops = await fetchBusStops();
     if(!stops.length) return null;
-    const s = (selectedStopID && stops.find(x=>x.StopID===selectedStopID)) || stops[0];
-    const p = await wmata('/NextBusService.svc/json/jPredictions', {StopID:s.StopID});
-    return {stopID:s.StopID, name:p.StopName||s.Name||'Bus stop', dist:s._d, preds:p.Predictions||[], stops};
+    const picked = selectedStopID && stops.find(x=>x.StopID===selectedStopID);
+    if(selectedStopID && !picked) selectedStopID = null;   // stop no longer in range / ID changed
+    const candidates = picked ? [picked] : stops.slice(0,3);
+    for(const s of candidates){
+      try{
+        const p = await fetchPredictions(s);
+        return {stopID:s.StopID, dist:s._d, preds:p.Predictions, stops};
+      }catch(err){
+        if(isKeyError(err)) throw err;
+      }
+    }
+    busStops = null;   // every candidate failed: re-fetch the stop list on the next refresh
+    const s = candidates[0];
+    return {stopID:s.StopID, dist:s._d, preds:[], stops, error:'Could not load arrivals for this stop. Try another stop or refresh.'};
+  }
+
+  // The bus board must not take down the rail board: only a rejected key is fatal.
+  function safeNearestBus(){
+    return nearestBus().catch(err=>{
+      if(isKeyError(err)) throw err;
+      return {failed:err.message||'Bus arrivals are unavailable right now.'};
+    });
+  }
+
+  function applyBus(bus){
+    if(!bus) renderBusMessage('No bus stop within 0.5 mi', '', false);
+    else if(bus.failed) renderBusMessage('Bus arrivals unavailable', bus.failed, true);
+    else renderBus(bus);
   }
 
   async function refresh(){
@@ -416,16 +469,10 @@
     try{
       if(!pos){ setStatus('Finding you…'); pos = await getPosition(); busStops = null; }
       setStatus('Loading arrivals…');
-      const [rail, bus] = await Promise.all([nearestRail(), nearestBus()]);
+      const [rail, bus] = await Promise.all([nearestRail(), safeNearestBus()]);
       if(rail) renderRail(rail.name, rail.dist, rail.trains);
       else { $('railName').textContent='No station within 2.5 km'; $('railRows').innerHTML=''; $('railWalk').textContent=''; $('railBoard').classList.remove('hidden'); }
-      if(bus) renderBus(bus);
-      else {
-        $('busName').textContent='No bus stop within 0.5 mi';
-        $('busName').classList.remove('hidden');
-        $('busStopSelect').classList.add('hidden');
-        $('busRows').innerHTML=''; $('busWalk').textContent=''; $('busBoard').classList.remove('hidden');
-      }
+      applyBus(bus);
       setStatus('Updated '+new Date().toLocaleTimeString([], {hour:'numeric',minute:'2-digit',second:'2-digit'}));
       clearTimeout(timer); timer=setTimeout(refresh, 30000);
     }catch(err){
@@ -489,8 +536,7 @@
   $('busStopSelect').addEventListener('change', async ()=>{
     selectedStopID = $('busStopSelect').value || null;
     try{
-      const bus = await nearestBus();
-      if(bus) renderBus(bus);
+      applyBus(await safeNearestBus());
     }catch(err){
       showError(err.message||String(err));
     }
