@@ -27,8 +27,15 @@ WMATA announced that on Dec 9, 2026 (12:00am ET) every Metro Bus GTFS `stop_id` 
 - Nothing bus-related is persisted. The only stored values are the API key and the optional pinned Metro *rail* station code. The stop picked in the bus dropdown is kept in memory only, and is dropped if it is no longer in the list.
 - `trip_id`, `service_id`, `shape_id`, `feed_version` and the other GTFS fields are not used anywhere.
 
-**What could not be confirmed:** the working assumption is that the REST `StopID` is already the regional stop code, so the REST bus path is unaffected. That could not be verified from WMATA's documentation, and no live API calls were made against the production API. Treat it as unconfirmed until checked against the live API after the switch.
+**Live findings (checked against the production API on Dec 17, 2026):**
 
-**Hardening added alongside the audit:** a failed, unreadable or malformed `jPredictions` response for one stop no longer breaks the board. By default the next-nearest stops (up to 3) are tried; a stop picked from the dropdown shows an inline error instead. A failing bus request no longer hides the rail board. Only a rejected API key shows the full-page error.
+- `jStops` works and still returns 7-digit `StopID` values, so the stop list and ID format were not broken by the change.
+- `jPredictions` returns HTTP 500 `"Error while retrieving predictions."` for **every** stop tested (40 of 40 near 7th & H St NW), including the stops `jStops` just returned. A bad or empty `StopID` returns 400 instead, so these IDs are accepted as valid and the failure is on WMATA's side, in the live predictions backend. The app is not sending anything wrong.
+- Other endpoints were fine at the same time: `jStopSchedule`, `jRoutes`, `jBusPositions` and the rail endpoints all returned 200.
+- It had already been failing for several days when first investigated (Dec 13-17), which is consistent with the Dec 9 GTFS-RT switch, but the start date and cause are not confirmed and WMATA has not been asked.
 
-**Check after Dec 9:** open the site near a bus stop after 12:00am ET on Dec 9, confirm bus arrivals appear, and compare one stop against WMATA's own site.
+**Fallback:** when live predictions fail for the chosen/closest stop, the bus board shows that stop's timetable from `jStopSchedule`, labelled "Scheduled", with a notice that live data is unavailable. It switches back to live predictions automatically once `jPredictions` recovers. Schedule times are compared in America/New_York time because WMATA returns them without a UTC offset.
+
+**Hardening added alongside the audit:** a failed, unreadable or malformed `jPredictions` response for one stop no longer breaks the board. By default the next-nearest stops (up to 3) are tried; a stop picked from the dropdown shows an inline error instead. A failing bus or rail request no longer hides the other board, and error messages name the failing endpoint. Only a rejected API key shows the full-page error.
+
+**Check:** if the bus board says "Scheduled", live predictions are still down at WMATA. For a cause or ETA, contact WMATA developer support.
