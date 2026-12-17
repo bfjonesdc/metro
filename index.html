@@ -359,12 +359,14 @@
     if(bus.error){
       rows.innerHTML = '<div class="empty err">'+esc(bus.error)+'</div>';
     } else if(!preds.length){
-      rows.innerHTML = '<div class="empty">No buses currently predicted at this stop.</div>';
+      rows.innerHTML = bus.scheduled
+        ? '<div class="empty">'+esc(SCHED_NOTICE)+'</div><div class="empty">No more scheduled arrivals at this stop today.</div>'
+        : '<div class="empty">No buses currently predicted at this stop.</div>';
     } else {
-      rows.innerHTML = preds.slice(0,5).map(p=>{
+      rows.innerHTML = (bus.scheduled ? '<div class="empty">'+esc(SCHED_NOTICE)+'</div>' : '') + preds.slice(0,5).map(p=>{
         return '<div class="row">'
           + '<div class="bullet bus">'+esc(p.RouteID||'?')+'</div>'
-          + '<div class="dest">'+esc(p.DirectionText||'—')+'<small>Metrobus</small></div>'
+          + '<div class="dest">'+esc(p.DirectionText||'—')+'<small>'+(p.sched ? 'Scheduled · '+esc(p.sched) : 'Metrobus')+'</small></div>'
           + minCell(p.Minutes)
           + '</div>';
       }).join('');
@@ -427,7 +429,44 @@
     return p;
   }
 
-  // Returns {stopID, dist, preds, stops, error?} or null when no stop is in range.
+  /* ---------- scheduled fallback (used only when live predictions fail) ---------- */
+  const SCHED_NOTICE = 'Live predictions are unavailable from WMATA right now. Showing scheduled times.';
+  const schedCache = {};   // StopID -> {day, arrivals}; the timetable only changes daily
+
+  // WMATA schedule times are DC wall-clock with no UTC offset, so compare against DC time, not the device's.
+  function dcNow(){
+    const p = Object.fromEntries(new Intl.DateTimeFormat('en-CA',{timeZone:'America/New_York',hourCycle:'h23',
+      year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit'})
+      .formatToParts(new Date()).map(x=>[x.type,x.value]));
+    return p.year+'-'+p.month+'-'+p.day+'T'+p.hour+':'+p.minute+':'+p.second;
+  }
+  function clock12(s){ const h=+s.slice(11,13); return ((h%12)||12)+':'+s.slice(14,16)+' '+(h<12?'AM':'PM'); }
+  function titleCase(s){
+    return String(s||'').toLowerCase().replace(/(^|[\s\-\/])([a-z])/g,(m,a,b)=>a+b.toUpperCase()).replace(/\bL'([a-z])/g,(m,c)=>"L'"+c.toUpperCase());
+  }
+
+  async function scheduledFallback(stop){
+    const now = dcNow(), day = now.slice(0,10);
+    let c = schedCache[stop.StopID];
+    if(!c || c.day!==day){
+      const d = await wmata('/Bus.svc/json/jStopSchedule', {StopID:stop.StopID});
+      if(!d || !Array.isArray(d.ScheduleArrivals)) throw new Error('Malformed jStopSchedule response.');
+      c = schedCache[stop.StopID] = {day, arrivals:d.ScheduleArrivals};
+    }
+    const nowMs = Date.parse(now+'Z');
+    return c.arrivals
+      .filter(a=>a && typeof a.ScheduleTime==='string' && !isNaN(Date.parse(a.ScheduleTime+'Z')))
+      .map(a=>({a, t:Date.parse(a.ScheduleTime+'Z')}))
+      .filter(x=>x.t>=nowMs).sort((x,y)=>x.t-y.t).slice(0,5)
+      .map(({a,t})=>({
+        RouteID:a.RouteID,
+        DirectionText:(a.TripDirectionText ? titleCase(a.TripDirectionText)+(a.TripHeadsign?' to ':'') : '')+titleCase(a.TripHeadsign),
+        Minutes:Math.max(1,Math.ceil((t-nowMs)/60000)),
+        sched:clock12(a.ScheduleTime)
+      }));
+  }
+
+  // Returns {stopID, dist, preds, stops, scheduled?, error?} or null when no stop is in range.
   // A failing stop (HTTP error, unreadable or malformed body) never fails the whole board:
   // by default the next-nearest stops are tried; a stop the user picked is shown with an inline error.
   async function nearestBus(){
@@ -448,6 +487,13 @@
     }
     busStops = null;   // every candidate failed: re-fetch the stop list on the next refresh
     const s = candidates[0];
+    try{
+      // Live predictions are down: show the timetable for the chosen/closest stop instead, labelled as scheduled.
+      return {stopID:s.StopID, dist:s._d, preds:await scheduledFallback(s), stops, scheduled:true};
+    }catch(err){
+      if(isKeyError(err)) throw err;
+      lastErr = lastErr || err;
+    }
     return {stopID:s.StopID, dist:s._d, preds:[], stops,
       error:'Could not load arrivals for this stop. '+(lastErr&&lastErr.message||'')+' Try another stop or refresh.'};
   }
