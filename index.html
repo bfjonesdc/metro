@@ -359,14 +359,14 @@
     if(bus.error){
       rows.innerHTML = '<div class="empty err">'+esc(bus.error)+'</div>';
     } else if(!preds.length){
-      rows.innerHTML = bus.scheduled
-        ? '<div class="empty">'+esc(SCHED_NOTICE)+'</div><div class="empty">No more scheduled arrivals at this stop today.</div>'
+      rows.innerHTML = bus.notice
+        ? '<div class="empty">'+esc(bus.notice)+'</div><div class="empty">No more scheduled arrivals at this stop today.</div>'
         : '<div class="empty">No buses currently predicted at this stop.</div>';
     } else {
-      rows.innerHTML = (bus.scheduled ? '<div class="empty">'+esc(SCHED_NOTICE)+'</div>' : '') + preds.slice(0,5).map(p=>{
+      rows.innerHTML = (bus.notice ? '<div class="empty">'+esc(bus.notice)+'</div>' : '') + preds.slice(0,5).map(p=>{
         return '<div class="row">'
           + '<div class="bullet bus">'+esc(p.RouteID||'?')+'</div>'
-          + '<div class="dest">'+esc(p.DirectionText||'—')+'<small>'+(p.sched ? 'Scheduled · '+esc(p.sched) : 'Metrobus')+'</small></div>'
+          + '<div class="dest">'+esc(p.DirectionText||'—')+'<small>'+(p.sched ? esc(p.sched) : 'Metrobus')+'</small></div>'
           + minCell(p.Minutes)
           + '</div>';
       }).join('');
@@ -429,9 +429,15 @@
     return p;
   }
 
-  /* ---------- scheduled fallback (used only when live predictions fail) ---------- */
-  const SCHED_NOTICE = 'Live predictions are unavailable from WMATA right now. Showing scheduled times.';
+  /* ---------- estimated / scheduled fallback (used only when live predictions fail) ---------- */
+  // jPredictions is down at WMATA, but the stop timetable (jStopSchedule) and live bus positions (jBusPositions,
+  // which report each bus's schedule deviation in minutes) still work. Trip IDs differ between the two feeds, so
+  // buses are matched to timetable rows by route + direction + trip start time. Matched trips get
+  // "scheduled time + deviation"; unmatched trips (not started, or untracked) keep their scheduled time.
+  const NOTICE_EST = 'WMATA live predictions are down. Times are estimated from the schedule and live bus positions.';
+  const NOTICE_SCHED = 'WMATA live predictions are down. Showing scheduled times.';
   const schedCache = {};   // StopID -> {day, arrivals}; the timetable only changes daily
+  const MIN = 60000;
 
   // WMATA schedule times are DC wall-clock with no UTC offset, so compare against DC time, not the device's.
   function dcNow(){
@@ -440,12 +446,34 @@
       .formatToParts(new Date()).map(x=>[x.type,x.value]));
     return p.year+'-'+p.month+'-'+p.day+'T'+p.hour+':'+p.minute+':'+p.second;
   }
-  function clock12(s){ const h=+s.slice(11,13); return ((h%12)||12)+':'+s.slice(14,16)+' '+(h<12?'AM':'PM'); }
+  function clock12(ms){
+    const d = new Date(ms), h = d.getUTCHours();   // ms are "DC wall-clock read as UTC", so use the UTC fields
+    return ((h%12)||12)+':'+String(d.getUTCMinutes()).padStart(2,'0')+' '+(h<12?'AM':'PM');
+  }
   function titleCase(s){
     return String(s||'').toLowerCase().replace(/(^|[\s\-\/])([a-z])/g,(m,a,b)=>a+b.toUpperCase()).replace(/\bL'([a-z])/g,(m,c)=>"L'"+c.toUpperCase());
   }
+  const tripKey = (route, dir, start) => [route, String(dir), start].join('|');
 
-  async function scheduledFallback(stop){
+  // Live deviation (minutes, + = late) per trip for the given routes. A route that fails is simply left unadjusted.
+  async function fetchDeviations(routes){
+    const dev = new Map();
+    await Promise.all(routes.map(async r=>{
+      try{
+        const d = await wmata('/Bus.svc/json/jBusPositions', {RouteID:r});
+        if(!d || !Array.isArray(d.BusPositions)) return;
+        for(const b of d.BusPositions){
+          if(!b || typeof b.TripStartTime!=='string' || !Number.isFinite(+b.Deviation)) continue;
+          const k = tripKey(b.RouteID, b.DirectionNum, b.TripStartTime);
+          if(!dev.has(k)) dev.set(k, +b.Deviation);
+        }
+      }catch(e){ if(isKeyError(e)) throw e; }
+    }));
+    return dev;
+  }
+
+  // Returns {preds, live}: live is true when at least one row was adjusted with a live bus position.
+  async function estimatedFallback(stop){
     const now = dcNow(), day = now.slice(0,10);
     let c = schedCache[stop.StopID];
     if(!c || c.day!==day){
@@ -454,19 +482,39 @@
       c = schedCache[stop.StopID] = {day, arrivals:d.ScheduleArrivals};
     }
     const nowMs = Date.parse(now+'Z');
-    return c.arrivals
+    const rows = c.arrivals
       .filter(a=>a && typeof a.ScheduleTime==='string' && !isNaN(Date.parse(a.ScheduleTime+'Z')))
       .map(a=>({a, t:Date.parse(a.ScheduleTime+'Z')}))
-      .filter(x=>x.t>=nowMs).sort((x,y)=>x.t-y.t).slice(0,5)
-      .map(({a,t})=>({
-        RouteID:a.RouteID,
-        DirectionText:(a.TripDirectionText ? titleCase(a.TripDirectionText)+(a.TripHeadsign?' to ':'') : '')+titleCase(a.TripHeadsign),
-        Minutes:Math.max(1,Math.ceil((t-nowMs)/60000)),
-        sched:clock12(a.ScheduleTime)
-      }));
+      .filter(x=>x.t>=nowMs-30*MIN && x.t<=nowMs+120*MIN);   // late buses can still be ahead of their timetable slot
+    const routes = [...new Set(rows.filter(x=>x.t<=nowMs+45*MIN).map(x=>x.a.RouteID).filter(Boolean))];
+    let dev = new Map();
+    try{ dev = await fetchDeviations(routes); }catch(e){ if(isKeyError(e)) throw e; }
+    let live = false;
+    const out = rows.map(({a,t})=>{
+      const d = dev.get(tripKey(a.RouteID, a.DirectionNum, a.StartTime));
+      const est = d===undefined ? t : t + Math.round(d)*MIN;
+      if(d!==undefined) live = true;
+      return {a, t, est, d};
+    }).filter(x=>x.d===undefined ? x.t>=nowMs : x.est>=nowMs-MIN)   // matched buses that already passed are dropped
+      .sort((x,y)=>x.est-y.est).slice(0,5)
+      .map(({a,t,est,d})=>{
+        let sched;
+        if(d===undefined) sched = 'Scheduled · '+clock12(t);
+        else{
+          const r = Math.round(d);
+          sched = 'Est. '+clock12(est)+' · '+(r>=1 ? r+' min late' : r<=-1 ? (-r)+' min early' : 'on time');
+        }
+        return {
+          RouteID:a.RouteID,
+          DirectionText:(a.TripDirectionText ? titleCase(a.TripDirectionText)+(a.TripHeadsign?' to ':'') : '')+titleCase(a.TripHeadsign),
+          Minutes:Math.max(1,Math.ceil((est-nowMs)/MIN)),
+          sched
+        };
+      });
+    return {preds:out, live};
   }
 
-  // Returns {stopID, dist, preds, stops, scheduled?, error?} or null when no stop is in range.
+  // Returns {stopID, dist, preds, stops, notice?, error?} or null when no stop is in range.
   // A failing stop (HTTP error, unreadable or malformed body) never fails the whole board:
   // by default the next-nearest stops are tried; a stop the user picked is shown with an inline error.
   async function nearestBus(){
@@ -488,8 +536,9 @@
     busStops = null;   // every candidate failed: re-fetch the stop list on the next refresh
     const s = candidates[0];
     try{
-      // Live predictions are down: show the timetable for the chosen/closest stop instead, labelled as scheduled.
-      return {stopID:s.StopID, dist:s._d, preds:await scheduledFallback(s), stops, scheduled:true};
+      // Live predictions are down: show estimated/scheduled times for the chosen/closest stop instead, clearly labelled.
+      const f = await estimatedFallback(s);
+      return {stopID:s.StopID, dist:s._d, preds:f.preds, stops, notice:f.live ? NOTICE_EST : NOTICE_SCHED};
     }catch(err){
       if(isKeyError(err)) throw err;
       lastErr = lastErr || err;

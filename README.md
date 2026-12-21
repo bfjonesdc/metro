@@ -34,8 +34,15 @@ WMATA announced that on Dec 9, 2026 (12:00am ET) every Metro Bus GTFS `stop_id` 
 - Other endpoints were fine at the same time: `jStopSchedule`, `jRoutes`, `jBusPositions` and the rail endpoints all returned 200.
 - It had already been failing for several days when first investigated (Dec 13-17), which is consistent with the Dec 9 GTFS-RT switch, but the start date and cause are not confirmed and WMATA has not been asked.
 
-**Fallback:** when live predictions fail for the chosen/closest stop, the bus board shows that stop's timetable from `jStopSchedule`, labelled "Scheduled", with a notice that live data is unavailable. It switches back to live predictions automatically once `jPredictions` recovers. Schedule times are compared in America/New_York time because WMATA returns them without a UTC offset.
+**Fallback:** when live predictions fail for the chosen/closest stop, the bus board builds estimates from two endpoints that still work:
+
+- `jStopSchedule` gives the stop's timetable.
+- `jBusPositions` (one call per route) gives each bus's live schedule deviation in minutes.
+
+The two feeds use different `TripID`s (different suffixes and numbering), so buses are matched to timetable rows by route + direction + trip start time. A matched trip is shown as "Est. h:mm PM · N min late/early/on time" (scheduled time plus deviation); a matched bus that has already passed the stop is dropped. Trips with no live match (not started yet, or untracked) show "Scheduled · h:mm PM". If `jBusPositions` also fails, everything shows as scheduled. The board switches back to real predictions automatically once `jPredictions` recovers.
+
+This is an approximation: it assumes the deviation reported now still holds at your stop, so treat times a few stops from the end of a trip as rough. Schedule times are compared in America/New_York time because WMATA returns them without a UTC offset. When checked against live data on Dec 21, every southbound D40/D4X bus near 7th & H matched, and the estimated times agreed with where the buses actually were.
 
 **Hardening added alongside the audit:** a failed, unreadable or malformed `jPredictions` response for one stop no longer breaks the board. By default the next-nearest stops (up to 3) are tried; a stop picked from the dropdown shows an inline error instead. A failing bus or rail request no longer hides the other board, and error messages name the failing endpoint. Only a rejected API key shows the full-page error.
 
-**Check:** if the bus board says "Scheduled", live predictions are still down at WMATA. For a cause or ETA, contact WMATA developer support.
+**Check:** if the bus board shows the "live predictions are down" notice, `jPredictions` is still failing at WMATA (it was still failing on Dec 21). For a cause or ETA, contact WMATA developer support.
