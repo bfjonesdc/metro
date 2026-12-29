@@ -212,6 +212,8 @@
   let pinnedStation = null;  // {Code, Name, Lat, Lon, together}
   let allStations = null;    // cached jStations list, fetched on demand
   let busStops = null;       // stops within 0.5 mi of pos, sorted by distance
+  let predsDownAt = 0;       // when live predictions last failed for every candidate stop
+  const PREDS_RETRY_MS = 3*60*1000;
   let selectedStopID = null; // user-chosen stop from the dropdown; null = closest
 
   /* ---------- persistence (localStorage, with Claude artifact storage fallback) ---------- */
@@ -267,15 +269,23 @@
   function esc(s){const d=document.createElement('div');d.textContent=s==null?'':String(s);return d.innerHTML;}
   function setStatus(msg){ $('status').textContent = msg; }
 
-  async function wmata(path, params){
+  async function wmata(path, params, timeoutMs){
     const url = new URL(API+path);
     Object.entries(params||{}).forEach(([k,v])=>url.searchParams.set(k,v));
     url.searchParams.set('api_key', apiKey);
-    const res = await fetch(url.toString());
+    const method = path.split('/').filter(Boolean)[2] || path;   // e.g. jStops, jPredictions
+    // WMATA can hang for ~10 s before failing, so no request may block the board indefinitely.
+    const ctl = new AbortController();
+    const to = setTimeout(()=>ctl.abort(), timeoutMs||20000);
+    let res;
+    try{ res = await fetch(url.toString(), {signal:ctl.signal}); }
+    catch(e){
+      if(e && e.name==='AbortError') throw Object.assign(new Error('WMATA did not respond in time ('+method+').'), {status:0});
+      throw e;
+    }finally{ clearTimeout(to); }
     const fail = msg => Object.assign(new Error(msg), {status:res.status});
     if(res.status===401||res.status===403) throw fail('WMATA rejected the API key. Tap "Key" and re-enter it.');
     if(res.status===429) throw fail('Rate limit hit. Wait a few seconds and try again.');
-    const method = path.split('/').filter(Boolean)[2] || path;   // e.g. jStops, jPredictions
     if(!res.ok) throw fail('WMATA API error ('+res.status+') from '+method+'.');
     try{ return await res.json(); }
     catch(e){ throw fail('WMATA returned an unreadable response from '+method+'.'); }
@@ -424,7 +434,7 @@
   }
 
   async function fetchPredictions(stop){
-    const p = await wmata('/NextBusService.svc/json/jPredictions', {StopID:stop.StopID});
+    const p = await wmata('/NextBusService.svc/json/jPredictions', {StopID:stop.StopID}, 5000);
     if(!p || !Array.isArray(p.Predictions)) throw new Error('Malformed jPredictions response for stop '+stop.StopID+'.');
     return p;
   }
@@ -524,14 +534,21 @@
     if(selectedStopID && !picked) selectedStopID = null;   // stop no longer in range / ID changed
     const candidates = picked ? [picked] : stops.slice(0,3);
     let lastErr = null;
-    for(const s of candidates){
-      try{
-        const p = await fetchPredictions(s);
-        return {stopID:s.StopID, dist:s._d, preds:p.Predictions, stops};
-      }catch(err){
-        if(isKeyError(err)) throw err;
-        lastErr = err;
+    if(Date.now()-predsDownAt < PREDS_RETRY_MS){
+      lastErr = new Error('Live predictions are down.');   // recently failed everywhere: go straight to the estimates
+    } else {
+      // Probe the candidates in parallel (nearest first wins) so one slow/failing stop doesn't delay the rest.
+      const results = await Promise.allSettled(candidates.map(fetchPredictions));
+      for(let i=0;i<results.length;i++){
+        const r = results[i];
+        if(r.status==='fulfilled'){
+          predsDownAt = 0;
+          return {stopID:candidates[i].StopID, dist:candidates[i]._d, preds:r.value.Predictions, stops};
+        }
+        if(isKeyError(r.reason)) throw r.reason;
+        lastErr = r.reason;
       }
+      predsDownAt = Date.now();
     }
     busStops = null;   // every candidate failed: re-fetch the stop list on the next refresh
     const s = candidates[0];
@@ -563,6 +580,15 @@
     });
   }
 
+  function applyRail(rail){
+    if(rail && rail.failed){
+      $('railName').textContent='Metro arrivals unavailable'; $('railWalk').textContent='';
+      $('railRows').innerHTML='<div class="empty err">'+esc(rail.failed)+'</div>'; $('railBoard').classList.remove('hidden');
+    }
+    else if(rail) renderRail(rail.name, rail.dist, rail.trains);
+    else { $('railName').textContent='No station within 2.5 km'; $('railRows').innerHTML=''; $('railWalk').textContent=''; $('railBoard').classList.remove('hidden'); }
+  }
+
   function applyBus(bus){
     if(!bus) renderBusMessage('No bus stop within 0.5 mi', '', false);
     else if(bus.failed) renderBusMessage('Bus arrivals unavailable', bus.failed, true);
@@ -576,14 +602,11 @@
     try{
       if(!pos){ setStatus('Finding you…'); pos = await getPosition(); busStops = null; }
       setStatus('Loading arrivals…');
-      const [rail, bus] = await Promise.all([safeNearestRail(), safeNearestBus()]);
-      if(rail && rail.failed){
-        $('railName').textContent='Metro arrivals unavailable'; $('railWalk').textContent='';
-        $('railRows').innerHTML='<div class="empty err">'+esc(rail.failed)+'</div>'; $('railBoard').classList.remove('hidden');
-      }
-      else if(rail) renderRail(rail.name, rail.dist, rail.trains);
-      else { $('railName').textContent='No station within 2.5 km'; $('railRows').innerHTML=''; $('railWalk').textContent=''; $('railBoard').classList.remove('hidden'); }
-      applyBus(bus);
+      // Each board renders as soon as its own data is ready; a slow bus request must not hold up the rail board.
+      await Promise.all([
+        safeNearestRail().then(applyRail),
+        safeNearestBus().then(applyBus)
+      ]);
       setStatus('Updated '+new Date().toLocaleTimeString([], {hour:'numeric',minute:'2-digit',second:'2-digit'}));
       clearTimeout(timer); timer=setTimeout(refresh, 30000);
     }catch(err){
@@ -634,7 +657,7 @@
     refresh();
   });
   $('keyInput').addEventListener('keydown', e=>{ if(e.key==='Enter') $('saveKey').click(); });
-  $('refreshBtn').addEventListener('click', ()=>{ pos=null; refresh(); });
+  $('refreshBtn').addEventListener('click', ()=>{ pos=null; predsDownAt=0; refresh(); });
   $('keyBtn').addEventListener('click', showSetup);
   $('stationBtn').addEventListener('click', showStationPanel);
   $('saveStation').addEventListener('click', async ()=>{
@@ -652,7 +675,7 @@
       showError(err.message||String(err));
     }
   });
-  $('retryBtn').addEventListener('click', ()=>{ pos=null; refresh(); });
+  $('retryBtn').addEventListener('click', ()=>{ pos=null; predsDownAt=0; refresh(); });
   document.addEventListener('visibilitychange', ()=>{ if(!document.hidden && apiKey) refresh(); });
 
   /* ---------- boot ---------- */
